@@ -1,28 +1,30 @@
-name: Promote pharma-ui to QA
 
-# Triggered manually — picks up the image currently running in DEV and opens
-# a PR in the GitOps repo to promote it to QA.
+name: Promote pharma-ui to QA
 
 on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
+
+concurrency:
+  group: pharma-ui-qa-promotion
+  cancel-in-progress: false
 
 env:
   GITOPS_REPO: ${{ vars.GITOPS_REPO }}
 
 jobs:
-
   promote:
     name: Open QA Promotion PR
     runs-on: ubuntu-latest
+    environment: qa
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout application repository
+        uses: actions/checkout@v5
 
-      - name: Checkout GitOps repo
+      - name: Checkout GitOps repository
         uses: actions/checkout@v5
         with:
           repository: ${{ env.GITOPS_REPO }}
@@ -31,85 +33,160 @@ jobs:
 
       - name: Install yq
         run: |
+          YQ_VERSION="v4.45.1"
           wget -qO /usr/local/bin/yq \
-            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
           chmod +x /usr/local/bin/yq
+          yq --version
 
-      - name: Validate DEV values file exists
+      # 1. Validate DEV values
+      - name: Validate DEV values file
         run: |
           DEV_VALUES="_gitops/envs/dev/values-pharma-ui.yaml"
+
           if [[ ! -f "$DEV_VALUES" ]]; then
-            echo "::error::DEV values file not found: ${DEV_VALUES}"
-            echo "::error::Cannot determine which image is running in DEV."
+            echo "::error::DEV values file not found: $DEV_VALUES"
             exit 1
           fi
-          echo "DEV_VALUES=${DEV_VALUES}" >> "$GITHUB_ENV"
 
+          echo "DEV_VALUES=$DEV_VALUES" >> "$GITHUB_ENV"
+
+      # 2. Read and validate DEV image tag
       - name: Read image tag from DEV
         run: |
           IMAGE_TAG=$(yq e '.image.tag' "$DEV_VALUES")
+
           if [[ -z "$IMAGE_TAG" || "$IMAGE_TAG" == "null" ]]; then
-            echo "::error::Could not read .image.tag from $DEV_VALUES"
+            echo "::error::Could not read image tag from DEV"
             exit 1
           fi
-          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
-          echo "Promoting image: ${IMAGE_TAG}"
 
-      - name: Create branch, commit, open PR
+          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Invalid Docker image tag"
+            exit 1
+          fi
+
+          echo "IMAGE_TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
+          echo "Promoting image: $IMAGE_TAG"
+
+      # 3. Validate QA values file
+      - name: Validate QA values file
+        run: |
+          QA_VALUES="_gitops/envs/qa/values-pharma-ui.yaml"
+
+          if [[ ! -f "$QA_VALUES" ]]; then
+            echo "::error::QA values file not found: $QA_VALUES"
+            exit 1
+          fi
+
+          echo "QA_VALUES=$QA_VALUES" >> "$GITHUB_ENV"
+
+      # 4. Skip if QA already uses this image
+      - name: Check current QA image
+        run: |
+          QA_IMAGE_TAG=$(yq e '.image.tag' "$QA_VALUES")
+
+          if [[ "$QA_IMAGE_TAG" == "$IMAGE_TAG" ]]; then
+            echo "::notice::QA already uses ${IMAGE_TAG}. No promotion needed."
+            exit 0
+          fi
+
+          echo "Current QA image: ${QA_IMAGE_TAG}"
+          echo "New QA image: ${IMAGE_TAG}"
+
+      # 5. Create promotion branch and update QA values
+      - name: Update QA image tag
         env:
           GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          GITOPS_REPO_NAME: ${{ env.GITOPS_REPO }}
+        run: |
+          cd _gitops
+
+          git fetch origin main
+
+          BRANCH="promote/qa/pharma-ui/${IMAGE_TAG}"
+
+          # Avoid opening another PR for the same image promotion.
+          EXISTING_PR=$(gh pr list \
+            --repo "$GITOPS_REPO_NAME" \
+            --head "$BRANCH" \
+            --state open \
+            --json url \
+            --jq '.[0].url // empty')
+
+          if [[ -n "$EXISTING_PR" ]]; then
+            echo "::notice title=QA PR already open::${EXISTING_PR}"
+            exit 0
+          fi
+
+          # Reuse an existing automation branch if one exists.
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BRANCH"
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+          else
+            git checkout -b "$BRANCH" origin/main
+          fi
+
+          export IMAGE_TAG
+
+          yq e '.image.tag = strenv(IMAGE_TAG)' -i \
+            "envs/qa/values-pharma-ui.yaml"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add envs/qa/values-pharma-ui.yaml
+
+          if git diff --staged --quiet; then
+            echo "::notice::QA already has the requested image."
+            exit 0
+          fi
+
+          git diff --staged
+
+          git commit -m "promote(qa): pharma-ui to ${IMAGE_TAG}"
+
+          git push -u origin "$BRANCH"
+
+          echo "PROMOTION_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+
+      # 6. Open QA promotion PR
+      - name: Create QA promotion PR
+        if: env.PROMOTION_BRANCH != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
           ACTOR: ${{ github.actor }}
           SERVER_URL: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           GITOPS_REPO_NAME: ${{ env.GITOPS_REPO }}
+          PROMOTION_BRANCH: ${{ env.PROMOTION_BRANCH }}
         run: |
-          VALUES="_gitops/envs/qa/values-pharma-ui.yaml"
-          BRANCH="promote/qa/pharma-ui/${IMAGE_TAG}"
-
-          if [[ ! -f "$VALUES" ]]; then
-            echo "::warning::$VALUES not found — QA PR skipped."
-            exit 0
-          fi
-
-          cd _gitops
-          git checkout -b "$BRANCH"
-          yq e ".image.tag = \"${IMAGE_TAG}\"" -i "envs/qa/values-pharma-ui.yaml"
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .
-          if git diff --staged --quiet; then
-            echo "QA already has this image — no PR needed"
-            exit 0
-          fi
-          git commit -m "promote(qa): pharma-ui → ${IMAGE_TAG}"
-          git push --force-with-lease origin "$BRANCH"
-
           printf '%s\n' \
             "## QA Promotion" \
             "" \
-            "Service : pharma-ui" \
-            "Image   : ${IMAGE_TAG}" \
-            "Promoted by : ${ACTOR}" \
-            "Build   : ${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}" \
+            "- Service: pharma-ui" \
+            "- Image: ${IMAGE_TAG}" \
+            "- Promoted by: ${ACTOR}" \
+            "- Workflow: ${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}" \
             "" \
             "## Checklist" \
             "- [ ] DEV smoke test passed" \
-            "- [ ] No unexpected config changes in this diff" \
-            "- [ ] QA team sign-off" \
+            "- [ ] No unexpected configuration changes" \
+            "- [ ] QA validation completed" \
+            "" \
+            "## Post-merge" \
+            "ArgoCD pharma-qa automatically syncs after this PR is merged." \
             "" \
             "Merging this PR updates envs/qa/values-pharma-ui.yaml." \
-            "ArgoCD (pharma-qa) auto-syncs on merge." > /tmp/pr-body.md
+            > /tmp/pr-body.md
 
-          PR_URL=$(gh pr view --repo "$GITOPS_REPO_NAME" --head "$BRANCH" --json url -q .url 2>/dev/null || true)
-          if [[ -n "$PR_URL" ]]; then
-            echo "::notice title=QA PR already open::${PR_URL}"
-          else
-            gh pr create \
-              --repo "$GITOPS_REPO_NAME" \
-              --title "promote(qa): pharma-ui → ${IMAGE_TAG}" \
-              --body-file /tmp/pr-body.md \
-              --base main \
-              --head "$BRANCH"
-            echo "::notice title=QA PR opened::Review and merge in ${GITOPS_REPO_NAME} to deploy to QA."
-          fi
+          gh pr create \
+            --repo "$GITOPS_REPO_NAME" \
+            --title "promote(qa): pharma-ui to ${IMAGE_TAG}" \
+            --body-file /tmp/pr-body.md \
+            --base main \
+            --head "$PROMOTION_BRANCH"
+
+          echo "::notice title=QA PR opened::Review and merge to deploy to QA."

@@ -1,20 +1,20 @@
-name: CI/CD — pharma-ui
 
-# Triggers on push to develop / release branches only.
-# PRs → lint, test, security run but no Docker build.
-# PROD promotion → promote-prod-pharma-ui.yml (workflow_dispatch)
+name: CI/CD — pharma-ui
 
 on:
   push:
     branches: [develop, 'release/**']
+    paths:
+      - 'frontend/**'
+      - '.github/workflows/ci-pharma-ui.yml'
+
   pull_request:
     branches: [main, develop]
+    paths:
+      - 'frontend/**'
+      - '.github/workflows/ci-pharma-ui.yml'
+
   workflow_dispatch:
-    inputs:
-      ref:
-        description: 'Branch to build'
-        required: false
-        default: 'develop'
 
 permissions:
   id-token: write
@@ -23,15 +23,21 @@ permissions:
   pull-requests: read
 
 env:
-  AWS_REGION: us-east-1
+  AWS_REGION: ap-southeast-2
   ECR_REPOSITORY: pharma-ui
   GITOPS_REPO: ${{ vars.GITOPS_REPO }}
 
 jobs:
-  # ── 1. Lint ───────────────────────────────────────────────────────────────
+
+  # 1. LINT
   lint:
     name: Lint
     runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: frontend
+
     steps:
       - uses: actions/checkout@v5
 
@@ -39,7 +45,8 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: '22'
-          cache: 'npm'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -47,11 +54,17 @@ jobs:
       - name: ESLint
         run: ./node_modules/.bin/eslint src/ --ext .js,.jsx
 
-  # ── 2. Unit Tests with Coverage ──────────────────────────────────────────
+
+  # 2. UNIT TESTS
   test:
     name: Unit Tests
     runs-on: ubuntu-latest
     needs: lint
+
+    defaults:
+      run:
+        working-directory: frontend
+
     steps:
       - uses: actions/checkout@v5
 
@@ -59,12 +72,13 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: '22'
-          cache: 'npm'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Run tests with coverage
+      - name: Run tests
         run: npm test -- --ci
         env:
           CI: true
@@ -73,14 +87,23 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: coverage-report
-          path: coverage/
+          path: frontend/coverage/
           retention-days: 3
 
-  # ── 3. Code Quality & Security (SonarCloud + npm audit) ──────────────────
+
+  # 3. SONARQUBE + NPM AUDIT
   sonar:
     name: Code Quality & Security
-    runs-on: ubuntu-latest
+
+    # This runner must have access to your local SonarQube.
+    runs-on: self-hosted
+
     needs: test
+
+    defaults:
+      run:
+        working-directory: frontend
+
     steps:
       - uses: actions/checkout@v5
         with:
@@ -90,30 +113,34 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: coverage-report
-          path: coverage/
+          path: frontend/coverage/
 
-      - name: SonarCloud Scan
-        uses: SonarSource/sonarcloud-github-action@v3
+      - name: SonarQube Scan
         env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-        with:
-          args: >
-            -Dsonar.organization=${{ vars.SONAR_ORG }}
-            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY_FRONTEND }}
-            -Dsonar.sources=src
-            -Dsonar.tests=src
-            -Dsonar.test.inclusions=**/*.test.js,**/*.test.jsx
+        run: |
+          sonar-scanner \
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY_FRONTEND }} \
+            -Dsonar.sources=src \
+            -Dsonar.tests=src \
+            -Dsonar.test.inclusions=**/*.test.js,**/*.test.jsx \
             -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
 
-      - name: npm audit (HIGH/CRITICAL — fail)
+      - name: npm audit
         run: npm audit --audit-level=high
-        continue-on-error: true
 
-  # ── 4. Build React App ───────────────────────────────────────────────────
+
+  # 4. BUILD REACT APPLICATION
   build:
     name: Build
     runs-on: ubuntu-latest
     needs: [test, sonar]
+
+    defaults:
+      run:
+        working-directory: frontend
+
     steps:
       - uses: actions/checkout@v5
 
@@ -121,7 +148,8 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: '22'
-          cache: 'npm'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -133,22 +161,27 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: build-artifact
-          path: build/
+          path: frontend/build/
 
-  # ── 5. Docker Build, Trivy Scan & Push to ECR ────────────────────────────
+
+  # 5. DOCKER BUILD, TRIVY SCAN AND ECR PUSH
   docker-build-push:
     name: Docker Build & Push
     runs-on: ubuntu-latest
+
     needs: build
+
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+
     outputs:
       image_tag: ${{ steps.tag.outputs.image_tag }}
+
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set short image tag
+      - name: Set image tag
         id: tag
-        run: echo "image_tag=sha-${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+        run: echo "image_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v5
@@ -164,14 +197,14 @@ jobs:
         run: |
           docker build \
             -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.image_tag }} \
-            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest .
+            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest \
+            ./frontend
 
-      - name: Trivy — scan image for vulnerabilities
+      - name: Trivy image scan
         uses: aquasecurity/trivy-action@master
         with:
           image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.image_tag }}
-          format: sarif
-          output: trivy-results.sarif
+          format: table
           severity: HIGH,CRITICAL
           exit-code: '0'
 
@@ -180,16 +213,21 @@ jobs:
           docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.image_tag }}
           docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
 
-  # ── 6. Deploy — DEV (direct push to gitops) ──────────────────────────────
+
+  # 6. UPDATE GITOPS DEV IMAGE TAG
   deploy-dev:
-    name: Deploy — DEV
+    name: Deploy DEV
     needs: docker-build-push
     runs-on: ubuntu-latest
+
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+
     environment: dev
+
     steps:
       - uses: actions/checkout@v5
 
-      - name: Checkout GitOps repo
+      - name: Checkout GitOps repository
         uses: actions/checkout@v5
         with:
           repository: ${{ env.GITOPS_REPO }}
@@ -202,16 +240,21 @@ jobs:
             https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
           chmod +x /usr/local/bin/yq
 
-      - name: Update image tag — DEV
+      - name: Update DEV image tag
         env:
           IMAGE_TAG: ${{ needs.docker-build-push.outputs.image_tag }}
         run: |
           yq e ".image.tag = \"${IMAGE_TAG}\"" -i \
             "_gitops/envs/dev/values-pharma-ui.yaml"
+
           cd _gitops
-          git config user.name  "github-actions[bot]"
+
+          git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .
-          git diff --staged --quiet && echo "Already up to date" && exit 0
-          git commit -m "ci(dev): update pharma-ui → ${IMAGE_TAG}"
+
+          git add envs/dev/values-pharma-ui.yaml
+
+          git diff --staged --quiet && exit 0
+
+          git commit -m "ci(dev): update pharma-ui to ${IMAGE_TAG}"
           git push

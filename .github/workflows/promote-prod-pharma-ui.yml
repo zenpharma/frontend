@@ -1,30 +1,30 @@
-name: Promote pharma-ui to PROD
 
-# Triggered manually — picks up the image currently running in QA and opens
-# a PR in the GitOps repo to promote it to PROD.
-# PROD ArgoCD app requires manual sync after merge.
+name: Promote pharma-ui to PROD
 
 on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
+
+concurrency:
+  group: pharma-ui-prod-promotion
+  cancel-in-progress: false
 
 env:
   GITOPS_REPO: ${{ vars.GITOPS_REPO }}
 
 jobs:
-
   promote:
     name: Open PROD Promotion PR
     runs-on: ubuntu-latest
     environment: prod
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout application repository
+        uses: actions/checkout@v5
 
-      - name: Checkout GitOps repo
+      - name: Checkout GitOps repository
         uses: actions/checkout@v5
         with:
           repository: ${{ env.GITOPS_REPO }}
@@ -33,88 +33,124 @@ jobs:
 
       - name: Install yq
         run: |
+          YQ_VERSION="v4.45.1"
           wget -qO /usr/local/bin/yq \
-            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
           chmod +x /usr/local/bin/yq
+          yq --version
 
-      - name: Validate QA values file exists
+      # 1. Validate QA values file
+      - name: Validate QA values file
         run: |
           QA_VALUES="_gitops/envs/qa/values-pharma-ui.yaml"
+
           if [[ ! -f "$QA_VALUES" ]]; then
-            echo "::error::QA values file not found: ${QA_VALUES}"
-            echo "::error::Cannot determine which image is running in QA."
+            echo "::error::QA values file not found: $QA_VALUES"
             exit 1
           fi
-          echo "QA_VALUES=${QA_VALUES}" >> "$GITHUB_ENV"
 
+          echo "QA_VALUES=$QA_VALUES" >> "$GITHUB_ENV"
+
+      # 2. Read and validate QA image tag
       - name: Read image tag from QA
         run: |
           IMAGE_TAG=$(yq e '.image.tag' "$QA_VALUES")
+
           if [[ -z "$IMAGE_TAG" || "$IMAGE_TAG" == "null" ]]; then
-            echo "::error::Could not read .image.tag from $QA_VALUES"
+            echo "::error::Could not read image tag from QA"
             exit 1
           fi
-          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
-          echo "Promoting image: ${IMAGE_TAG}"
 
-      - name: Validate PROD values file exists
+          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Invalid Docker image tag"
+            exit 1
+          fi
+
+          echo "IMAGE_TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
+          echo "Promoting image: $IMAGE_TAG"
+
+      # 3. Validate PROD values file
+      - name: Validate PROD values file
         run: |
           PROD_VALUES="_gitops/envs/prod/values-pharma-ui.yaml"
+
           if [[ ! -f "$PROD_VALUES" ]]; then
-            echo "::error::PROD values file not found: ${PROD_VALUES}"
+            echo "::error::PROD values file not found: $PROD_VALUES"
             exit 1
           fi
+
           echo "PROD_VALUES=envs/prod/values-pharma-ui.yaml" >> "$GITHUB_ENV"
 
-      - name: Create branch, patch values, open PR
+      # 4. Create promotion branch and update PROD
+      - name: Create promotion branch and update PROD
+        env:
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          cd _gitops
+
+          git fetch origin main
+          git checkout -b "promote/prod/pharma-ui/${IMAGE_TAG}-${RUN_ID}" origin/main
+
+          export IMAGE_TAG
+
+          yq e '.image.tag = strenv(IMAGE_TAG)' -i "$PROD_VALUES"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add "$PROD_VALUES"
+
+          if git diff --staged --quiet; then
+            echo "::notice::PROD already uses image ${IMAGE_TAG}. No PR needed."
+            exit 0
+          fi
+
+          git diff --staged
+
+          git commit -m "promote(prod): pharma-ui to ${IMAGE_TAG}"
+
+          git push -u origin "promote/prod/pharma-ui/${IMAGE_TAG}-${RUN_ID}"
+
+      # 5. Open PROD promotion PR
+      - name: Create PROD promotion PR
         env:
           GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
           ACTOR: ${{ github.actor }}
           SERVER_URL: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           GITOPS_REPO_NAME: ${{ env.GITOPS_REPO }}
         run: |
-          BRANCH="promote/prod/pharma-ui/${IMAGE_TAG}"
-
-          cd _gitops
-          git checkout -b "$BRANCH"
-          yq e ".image.tag = \"${IMAGE_TAG}\"" -i "${PROD_VALUES}"
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .
-          if git diff --staged --quiet; then
-            echo "::notice::PROD already has image ${IMAGE_TAG} — no PR needed."
-            exit 0
-          fi
-          git commit -m "promote(prod): pharma-ui → ${IMAGE_TAG}"
-          git push origin "$BRANCH"
+          BRANCH="promote/prod/pharma-ui/${IMAGE_TAG}-${RUN_ID}"
 
           printf '%s\n' \
             "## PROD Promotion" \
             "" \
-            "Service : pharma-ui" \
-            "Image   : ${IMAGE_TAG}" \
-            "Promoted from QA by : ${ACTOR}" \
-            "Workflow run : ${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}" \
+            "- Service: pharma-ui" \
+            "- Image: ${IMAGE_TAG}" \
+            "- Promoted from QA by: ${ACTOR}" \
+            "- Workflow: ${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}" \
             "" \
             "## Pre-merge Checklist" \
             "- [ ] QA sign-off received" \
             "- [ ] Change ticket / CAB approved" \
-            "- [ ] No unexpected config changes in this diff" \
+            "- [ ] No unexpected configuration changes" \
             "- [ ] Runbook link added to change ticket" \
             "" \
             "## Post-merge" \
-            "ArgoCD app \`pharma-prod/pharma-ui\` is configured for **manual sync**." \
-            "After merging, trigger sync in ArgoCD and monitor the rollout." \
+            "ArgoCD application pharma-prod/pharma-ui requires manual sync." \
+            "After merging, manually sync ArgoCD and monitor the rollout." \
             "" \
-            "Merging this PR updates ${PROD_VALUES}." > /tmp/pr-body.md
+            "Merging this PR updates ${PROD_VALUES}." \
+            > /tmp/pr-body.md
 
           gh pr create \
             --repo "$GITOPS_REPO_NAME" \
-            --title "promote(prod): pharma-ui → ${IMAGE_TAG}" \
+            --title "promote(prod): pharma-ui to ${IMAGE_TAG}" \
             --body-file /tmp/pr-body.md \
             --base main \
             --head "$BRANCH"
 
-          echo "::notice title=PROD PR opened::Review, get approvals, and merge in ${GITOPS_REPO_NAME}. Then manually sync ArgoCD pharma-prod/pharma-ui."
+          echo "::notice title=PROD PR opened::Review and approve the promotion PR before merging."
