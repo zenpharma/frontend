@@ -1,4 +1,4 @@
-
+# This workflow is triggered on pushes to the develop branch and release branches, as well as pull requests targeting main and develop. It performs linting, unit testing, code quality checks with SonarQube, builds the React application, builds a Docker image, scans it for vulnerabilities using Trivy, pushes it to Amazon ECR, and updates the GitOps repository with the new image tag for deployment to the development environment.
 name: CI/CD — pharma-ui
 
 on:
