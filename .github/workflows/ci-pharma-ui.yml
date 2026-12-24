@@ -1,18 +1,16 @@
-# This workflow is triggered on pushes to the develop branch and release branches, as well as pull requests targeting main and develop. It performs linting, unit testing, code quality checks with SonarQube, builds the React application, builds a Docker image, scans it for vulnerabilities using Trivy, pushes it to Amazon ECR, and updates the GitOps repository with the new image tag for deployment to the development environment.
+
 name: CI/CD — pharma-ui
 
 on:
   push:
-    branches: [develop, 'release/**']
-    paths:
-      - 'frontend/**'
-      - '.github/workflows/ci-pharma-ui.yml'
+    branches:
+      - develop
+      - 'release/**'
 
   pull_request:
-    branches: [main, develop]
-    paths:
-      - 'frontend/**'
-      - '.github/workflows/ci-pharma-ui.yml'
+    branches:
+      - main
+      - develop
 
   workflow_dispatch:
 
@@ -34,25 +32,22 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
 
-    defaults:
-      run:
-        working-directory: frontend
-
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout code
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
 
       - name: ESLint
-        run: ./node_modules/.bin/eslint src/ --ext .js,.jsx
+        run: npm run lint
 
 
   # 2. UNIT TESTS
@@ -61,19 +56,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
 
-    defaults:
-      run:
-        working-directory: frontend
-
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout code
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -87,7 +79,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: coverage-report
-          path: frontend/coverage/
+          path: coverage/
           retention-days: 3
 
 
@@ -95,39 +87,45 @@ jobs:
   sonar:
     name: Code Quality & Security
 
-    # This runner must have access to your local SonarQube.
+    # Local SonarQube requires a self-hosted runner.
     runs-on: self-hosted
 
     needs: test
 
-    defaults:
-      run:
-        working-directory: frontend
-
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout code
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci
 
       - name: Download coverage report
         uses: actions/download-artifact@v7
         with:
           name: coverage-report
-          path: frontend/coverage/
+          path: coverage/
 
       - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v6
         env:
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-        run: |
-          sonar-scanner \
-            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY_FRONTEND }} \
-            -Dsonar.sources=src \
-            -Dsonar.tests=src \
-            -Dsonar.test.inclusions=**/*.test.js,**/*.test.jsx \
+        with:
+          args: >
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY_FRONTEND }}
+            -Dsonar.sources=src
+            -Dsonar.tests=src
+            -Dsonar.test.inclusions=**/*.test.js,**/*.test.jsx
             -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
 
-      - name: npm audit
+      - name: NPM Security Audit
         run: npm audit --audit-level=high
 
 
@@ -135,21 +133,19 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
+
     needs: [test, sonar]
 
-    defaults:
-      run:
-        working-directory: frontend
-
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout code
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -161,7 +157,8 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: build-artifact
-          path: frontend/build/
+          path: build/
+          retention-days: 3
 
 
   # 5. DOCKER BUILD, TRIVY SCAN AND ECR PUSH
@@ -177,7 +174,8 @@ jobs:
       image_tag: ${{ steps.tag.outputs.image_tag }}
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout code
+        uses: actions/checkout@v5
 
       - name: Set image tag
         id: tag
@@ -198,7 +196,7 @@ jobs:
           docker build \
             -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.image_tag }} \
             -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest \
-            ./frontend
+            .
 
       - name: Trivy image scan
         uses: aquasecurity/trivy-action@master
@@ -217,6 +215,7 @@ jobs:
   # 6. UPDATE GITOPS DEV IMAGE TAG
   deploy-dev:
     name: Deploy DEV
+
     needs: docker-build-push
     runs-on: ubuntu-latest
 
@@ -225,8 +224,6 @@ jobs:
     environment: dev
 
     steps:
-      - uses: actions/checkout@v5
-
       - name: Checkout GitOps repository
         uses: actions/checkout@v5
         with:
