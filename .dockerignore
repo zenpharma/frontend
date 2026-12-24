@@ -1,0 +1,33 @@
+```dockerignore
+# Dependencies
+node_modules/
+
+# Git
+.git/
+.gitignore
+
+# Build and test output
+build/
+dist/
+coverage/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local environment files
+.env
+.env.*
+!.env.production
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Python files
+.venv/
+__pycache__/
+*.pyc
+```
