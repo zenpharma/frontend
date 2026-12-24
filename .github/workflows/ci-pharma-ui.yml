@@ -1,4 +1,4 @@
-#yaml
+
 name: CI/CD — pharma-ui
 
 on:
@@ -14,8 +14,8 @@ on:
 
   workflow_dispatch:
 
+# OIDC permission removed because we are using AWS access keys.
 permissions:
-  id-token: write
   contents: read
   actions: read
   pull-requests: read
@@ -86,13 +86,9 @@ jobs:
   # 3. SONARQUBE + NPM AUDIT
   sonar:
     name: Code Quality & Security
-
-    # Local SonarQube runs through our WSL self-hosted runner.
     runs-on: self-hosted
-
     needs: test
 
-    # Do not run untrusted pull-request code on a personal machine.
     if: github.event_name != 'pull_request'
 
     steps:
@@ -133,12 +129,11 @@ jobs:
           case "$SONAR_HOST_URL" in
             http://*|https://*) ;;
             *)
-              echo "ERROR: SONAR_HOST_URL must start with http:// or https://"
+              echo "ERROR: Invalid SONAR_HOST_URL"
               exit 1
               ;;
           esac
 
-          echo "Checking SonarQube server..."
           curl --fail --silent --show-error \
             "$SONAR_HOST_URL/api/server/version"
 
@@ -167,7 +162,6 @@ jobs:
 
     needs: [test, sonar]
 
-    # Build PRs even when the Sonar job is intentionally skipped.
     if: >-
       always() &&
       needs.test.result == 'success' &&
@@ -220,11 +214,16 @@ jobs:
         id: tag
         run: echo "image_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      - name: Configure AWS credentials (OIDC)
+      # AWS ACCESS KEY AUTHENTICATION
+      - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v5
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/pharma-dev-github-actions-role
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
 
       - name: Login to Amazon ECR
         id: login-ecr
